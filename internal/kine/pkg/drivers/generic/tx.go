@@ -3,8 +3,11 @@ package generic
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yyewolf/petri/internal/kine/pkg/metrics"
 	"github.com/yyewolf/petri/internal/kine/pkg/query"
 	"github.com/yyewolf/petri/internal/kine/pkg/server"
@@ -15,24 +18,30 @@ import (
 var _ server.Transaction = (*Tx)(nil)
 
 type Tx struct {
+	i uuid.UUID
 	x *sql.Tx
 	d *Generic
 }
 
 func (d *Generic) BeginTx(ctx context.Context, opts *sql.TxOptions) (server.Transaction, error) {
-	logrus.Tracef("TX BEGIN")
+	if opts == nil {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	}
+	id := uuid.New()
+	logrus.Tracef("TX BEGIN id=%s, isolation='%s'", id, opts.Isolation)
 	x, err := d.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	return &Tx{
+		i: id,
 		x: x,
 		d: d,
 	}, nil
 }
 
 func (t *Tx) Commit() error {
-	logrus.Tracef("TX COMMIT")
+	logrus.Tracef("TX COMMIT id=%s", t.i)
 	return t.x.Commit()
 }
 
@@ -43,7 +52,7 @@ func (t *Tx) MustCommit() {
 }
 
 func (t *Tx) Rollback() error {
-	logrus.Tracef("TX ROLLBACK")
+	logrus.Tracef("TX ROLLBACK id=%s", t.i)
 	return t.x.Rollback()
 }
 
@@ -73,7 +82,7 @@ func (t *Tx) SetCompactRevision(ctx context.Context, revision int64) error {
 
 func (t *Tx) Compact(ctx context.Context, from, to int64) (int64, error) {
 	logrus.Tracef("TX COMPACT %v => %v", from, to)
-	res, err := t.execute(ctx, t.d.CompactSQL, from, to, from, to)
+	res, err := t.execute(ctx, t.d.CompactSQL, from, to, from, to-1)
 	if err != nil {
 		return 0, err
 	}
@@ -92,6 +101,45 @@ func (t *Tx) CurrentRevision(ctx context.Context) (int64, error) {
 	err := row.Scan(&id)
 	if err == sql.ErrNoRows {
 		return 0, nil
+	}
+	return id, err
+}
+
+func (t *Tx) Insert(ctx context.Context, key string, created, deleted bool, previousRevision, ttl int64, value []byte) (id int64, err error) {
+	if t.d.TranslateErr != nil {
+		defer func() {
+			if err != nil && !t.d.isInsertRetry(err) {
+				err = t.d.TranslateErr(err)
+			}
+		}()
+	}
+
+	createInt := boolToInt(created)
+	deleteInt := boolToInt(deleted)
+	opBits := createInt<<1 | deleteInt
+	cols := []any{opBits, previousRevision, key, createInt, deleteInt, previousRevision, ttl, value, key, previousRevision}
+
+	if t.d.LastInsertID {
+		res, err := t.execute(ctx, t.d.InsertSQL, cols...)
+		if err != nil {
+			return 0, err
+		}
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if rows == 0 {
+			return 0, nil
+		}
+		return res.LastInsertId()
+	}
+
+	err = t.queryRow(ctx, t.d.InsertReturningSQL, cols...).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		metrics.InsertErrorsTotal.WithLabelValues(strconv.FormatBool(t.d.isInsertRetry(err))).Inc()
 	}
 	return id, err
 }

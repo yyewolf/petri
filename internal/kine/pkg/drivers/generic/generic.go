@@ -32,11 +32,22 @@ var (
 	WithVal    = Columns + ", value"
 	WithOldVal = WithVal + ", old_value"
 	ListFmt    = `
-		SELECT current_rev, compact_rev, %s
-		FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-		INNER JOIN (%s) AS mkv USING (id)
-		WHERE (deleted = 0 OR ?)
-		ORDER BY name ASC
+		WITH
+		ikv AS (%s),
+		ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+		mkv AS (SELECT %s FROM kine INNER JOIN ikv USING (id) WHERE (deleted = 0 OR ?)),
+		fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+		SELECT * FROM ckv, fkv ORDER BY name ASC
+		`
+	insertSQL = `
+		INSERT %s INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+		WITH
+		op AS (SELECT CAST(? AS %s) AS bits),
+		ikv AS (SELECT id, deleted, COALESCE(NULLIF(create_revision, 0), id) AS create_revision, value FROM kine WHERE id = ?),
+		dkv AS (SELECT create_revision, value FROM ikv WHERE deleted = 0)
+		SELECT ?, ?, ?, COALESCE((SELECT create_revision FROM dkv), 0), ?, ?, ?, (SELECT value FROM dkv)
+		WHERE COALESCE((SELECT MAX(id) FROM kine WHERE name = ?), 0) = ?
+		  AND (SELECT CASE WHEN COALESCE((SELECT deleted FROM ikv), 1) = 1 THEN (SELECT bits = 2 FROM op) ELSE (SELECT bits < 2 FROM op) END) %s
 		`
 	CurrentRevSQL  = `SELECT MAX(id) AS current_rev FROM kine`
 	CompactRevSQL  = `SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key'`
@@ -44,12 +55,12 @@ var (
 	EqualsNameSQL  = `SELECT MAX(id) AS id FROM kine WHERE name = ? %s`
 	AnyNameSQL     = `SELECT MAX(id) AS id FROM kine %s GROUP BY name`
 
-	allSQL     = fmt.Sprintf(ListFmt, Columns, CurrentRevSQL, CompactRevSQL, AnyNameSQL)
-	allValSQL  = fmt.Sprintf(ListFmt, WithVal, CurrentRevSQL, CompactRevSQL, AnyNameSQL)
-	listSQL    = fmt.Sprintf(ListFmt, Columns, CurrentRevSQL, CompactRevSQL, BetweenNameSQL)
-	listValSQL = fmt.Sprintf(ListFmt, WithVal, CurrentRevSQL, CompactRevSQL, BetweenNameSQL)
-	getSQL     = fmt.Sprintf(ListFmt, Columns, CurrentRevSQL, CompactRevSQL, EqualsNameSQL)
-	getValSQL  = fmt.Sprintf(ListFmt, WithVal, CurrentRevSQL, CompactRevSQL, EqualsNameSQL)
+	allSQL     = fmt.Sprintf(ListFmt, AnyNameSQL, CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns))
+	allValSQL  = fmt.Sprintf(ListFmt, AnyNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
+	listSQL    = fmt.Sprintf(ListFmt, BetweenNameSQL, CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns))
+	listValSQL = fmt.Sprintf(ListFmt, BetweenNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
+	getSQL     = fmt.Sprintf(ListFmt, EqualsNameSQL, CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns))
+	getValSQL  = fmt.Sprintf(ListFmt, EqualsNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
 )
 
 type ErrRetry func(error) bool
@@ -93,42 +104,17 @@ type Generic struct {
 	CompactSQL              *query.Named
 	UpdateCompactSQL        *query.Named
 	PostCompactSQL          *query.Named
-	InsertSQL               *query.Named
 	FillSQL                 *query.Named
-	InsertLastInsertIDSQL   *query.Named
+	InsertSQL               *query.Named
+	InsertReturningSQL      *query.Named
 	GetSizeSQL              *query.Named
 	Retry                   ErrRetry
 	InsertRetry             ErrRetry
+	TxRetry                 ErrRetry
 	TranslateErr            TranslateErr
 	TranslateStartKeyFunc   SubstituteFunc
 	ErrCode                 ErrCode
 	FillRetryDuration       time.Duration
-}
-
-func (d *Generic) Migrate(ctx context.Context) {
-	var (
-		count     = 0
-		countKV   = d.queryRow(ctx, query.New("SELECT COUNT(*) FROM key_value", "?", false, ""))
-		countKine = d.queryRow(ctx, query.New("SELECT COUNT(*) FROM kine", "?", false, ""))
-	)
-
-	if err := countKV.Scan(&count); err != nil || count == 0 {
-		return
-	}
-
-	if err := countKine.Scan(&count); err != nil || count != 0 {
-		return
-	}
-
-	logrus.Infof("Migrating content from old table")
-	_, err := d.execute(ctx,
-		query.New(`INSERT INTO kine(deleted, create_revision, prev_revision, name, value, created, lease)
-					SELECT 0, 0, 0, kv.name, kv.value, 1, CASE WHEN kv.ttl > 0 THEN 15 ELSE 0 END
-					FROM key_value kv
-						WHERE kv.id IN (SELECT MAX(kvd.id) FROM key_value kvd GROUP BY kvd.name)`, "?", false, ""))
-	if err != nil {
-		logrus.Errorf("Migration failed: %v", err)
-	}
 }
 
 func configureConnectionPooling(connPoolConfig ConnectionPoolConfig, db *sql.DB, driverName string) {
@@ -161,13 +147,17 @@ func openAndTest(connector driver.Connector) (*sql.DB, error) {
 	return db, nil
 }
 
-func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connector driver.Connector, connPoolConfig ConnectionPoolConfig, paramCharacter string, numbered bool, metricsRegisterer prometheus.Registerer) (*Generic, error) {
+func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connector driver.Connector, connPoolConfig ConnectionPoolConfig, opts query.Options, metricsRegisterer prometheus.Registerer) (*Generic, error) {
 	var (
 		db  *sql.DB
 		err error
 	)
 
-	for i := 0; i < 300; i++ {
+	if opts.IntegerType == "" || opts.ParamCharacter == "" {
+		return nil, errors.New("invalid driver-specific query options")
+	}
+
+	for range 300 {
 		db, err = openAndTest(connector)
 		if err == nil {
 			break
@@ -179,6 +169,10 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 			return nil, ctx.Err()
 		case <-time.After(time.Second):
 		}
+	}
+
+	if err != nil {
+		return nil, err
 	}
 
 	wg.Add(1)
@@ -197,111 +191,132 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 		metricsRegisterer.MustRegister(collectors.NewDBStatsCollector(db, "kine"))
 	}
 
+	insertWithOptsSQL := fmt.Sprintf(insertSQL, opts.ConflictPre, opts.IntegerType, opts.ConflictPost)
 	return &Generic{
 		DB: db,
 
-		AllCurrentSQL:           query.New(fmt.Sprintf(allSQL, ""), paramCharacter, numbered, "AllCurrent"),
-		AllCurrentValSQL:        query.New(fmt.Sprintf(allValSQL, ""), paramCharacter, numbered, "AllCurrentVal"),
-		ListCurrentSQL:          query.New(fmt.Sprintf(listSQL, ""), paramCharacter, numbered, "ListCurrent"),
-		ListCurrentValSQL:       query.New(fmt.Sprintf(listValSQL, ""), paramCharacter, numbered, "ListCurrentVal"),
-		ListRevisionStartSQL:    query.New(fmt.Sprintf(getSQL, "AND id <= ?"), paramCharacter, numbered, "ListRevisionStart"),
-		ListRevisionStartValSQL: query.New(fmt.Sprintf(getValSQL, "AND id <= ?"), paramCharacter, numbered, "ListRevisionStartVal"),
-		GetRevisionAfterSQL:     query.New(fmt.Sprintf(listSQL, "AND id <= ?"), paramCharacter, numbered, "GetRevisionAfter"),
-		GetRevisionAfterValSQL:  query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), paramCharacter, numbered, "GetRevisionAfterVal"),
-		CurrentRevSQL:           query.New(CurrentRevSQL, paramCharacter, numbered, "CurrentRev"),
-		CompactRevSQL:           query.New(CompactRevSQL, paramCharacter, numbered, "CompactRev"),
+		AllCurrentSQL:           query.New(fmt.Sprintf(allSQL, ""), opts, "AllCurrent"),
+		AllCurrentValSQL:        query.New(fmt.Sprintf(allValSQL, ""), opts, "AllCurrentVal"),
+		ListCurrentSQL:          query.New(fmt.Sprintf(listSQL, ""), opts, "ListCurrent"),
+		ListCurrentValSQL:       query.New(fmt.Sprintf(listValSQL, ""), opts, "ListCurrentVal"),
+		ListRevisionStartSQL:    query.New(fmt.Sprintf(getSQL, "AND id <= ?"), opts, "ListRevisionStart"),
+		ListRevisionStartValSQL: query.New(fmt.Sprintf(getValSQL, "AND id <= ?"), opts, "ListRevisionStartVal"),
+		GetRevisionAfterSQL:     query.New(fmt.Sprintf(listSQL, "AND id <= ?"), opts, "GetRevisionAfter"),
+		GetRevisionAfterValSQL:  query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal"),
+		CurrentRevSQL:           query.New(CurrentRevSQL, opts, "CurrentRev"),
+		CompactRevSQL:           query.New(CompactRevSQL, opts, "CompactRev"),
+		InsertSQL:               query.New(insertWithOptsSQL, opts, "Insert"),
+		InsertReturningSQL:      query.New(insertWithOptsSQL+" RETURNING id", opts, "InsertReturning"),
 
 		GetSingleSQL: query.New(fmt.Sprintf(`
-			SELECT current_rev, compact_rev, %s
-			FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-			WHERE id = (%s)
-			AND (deleted = 0 OR ?)`,
-			Columns, CurrentRevSQL, CompactRevSQL, fmt.Sprintf(EqualsNameSQL, "")), paramCharacter, numbered, "GetSingle"),
+			WITH
+			ikv AS (%s),
+			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+			mkv AS (SELECT %s FROM kine WHERE id = (SELECT * FROM ikv) AND (deleted = 0 OR ?)),
+			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+			SELECT * FROM ckv, fkv`,
+			fmt.Sprintf(EqualsNameSQL, ""), CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns)), opts, "GetSingle"),
 
 		GetSingleValSQL: query.New(fmt.Sprintf(`
-			SELECT current_rev, compact_rev, %s
-			FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-			WHERE id = (%s)
-			AND (deleted = 0 OR ?)`,
-			WithVal, CurrentRevSQL, CompactRevSQL, fmt.Sprintf(EqualsNameSQL, "")), paramCharacter, numbered, "GetSingleVal"),
+			WITH
+			ikv AS (%s),
+			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+			mkv AS (SELECT %s FROM kine WHERE id = (SELECT * FROM ikv) AND (deleted = 0 OR ?)),
+			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+			SELECT * FROM ckv, fkv`,
+			fmt.Sprintf(EqualsNameSQL, ""), CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal)), opts, "GetSingleVal"),
 
 		CountAllCurrentSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
 			WHERE (deleted = 0 OR ?)`,
-			CurrentRevSQL, fmt.Sprintf(AnyNameSQL, "")), paramCharacter, numbered, "CountAllCurrent"),
+			CurrentRevSQL, fmt.Sprintf(AnyNameSQL, "")), opts, "CountAllCurrent"),
 
 		CountCurrentSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
 			WHERE (deleted = 0 OR ?)`,
-			CurrentRevSQL, fmt.Sprintf(BetweenNameSQL, "")), paramCharacter, numbered, "CountCurrent"),
+			CurrentRevSQL, fmt.Sprintf(BetweenNameSQL, "")), opts, "CountCurrent"),
 
 		CountAllRevisionSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
 			WHERE (deleted = 0 OR ?)`,
-			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(AnyNameSQL, "WHERE id <= ?")), paramCharacter, numbered, "CountAllRevision"),
+			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(AnyNameSQL, "WHERE id <= ?")), opts, "CountAllRevision"),
 
 		CountRevisionSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
 			WHERE (deleted = 0 OR ?)`,
-			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(BetweenNameSQL, "AND id <= ?")), paramCharacter, numbered, "CountRevision"),
+			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(BetweenNameSQL, "AND id <= ?")), opts, "CountRevision"),
 
 		AfterOldValSQL: query.New(fmt.Sprintf(`
-			SELECT current_rev, compact_rev, %s
-			FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-			WHERE	name >= ? AND name < ?
-			AND	id > ?
-			ORDER BY id ASC`,
-			WithOldVal, CurrentRevSQL, CompactRevSQL), paramCharacter, numbered, "AfterOldVal"),
+			WITH
+			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+			mkv AS (SELECT %s FROM kine WHERE name >= ? AND name < ? AND id > ?),
+			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+			SELECT * FROM ckv, fkv ORDER BY id ASC`,
+			CurrentRevSQL, CompactRevSQL, WithOldVal, Nulls(WithOldVal)), opts, "AfterOldVal"),
 
 		AfterAllOldValSQL: query.New(fmt.Sprintf(`
-			SELECT current_rev, compact_rev, %s
-			FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-			WHERE id > ?
-			ORDER BY id ASC`,
-			WithOldVal, CurrentRevSQL, CompactRevSQL), paramCharacter, numbered, "AfterAllOldVal"),
+			WITH
+			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+			mkv AS (SELECT %s FROM kine WHERE id > ?),
+			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+			SELECT * FROM ckv, fkv ORDER BY id ASC`,
+			CurrentRevSQL, CompactRevSQL, WithOldVal, Nulls(WithOldVal)), opts, "AfterAllOldVal"),
 
 		AfterSingleOldValSQL: query.New(fmt.Sprintf(`
-			SELECT current_rev, compact_rev, %s
-			FROM (%s) AS current_rev, (%s) AS compact_rev, kine
-			WHERE name = ?
-			AND id > ?
-			ORDER BY id ASC`,
-			WithOldVal, CurrentRevSQL, CompactRevSQL), paramCharacter, numbered, "AfterSingleOldVal"),
+			WITH
+			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
+			mkv AS (SELECT %s FROM kine WHERE name = ? AND id > ?),
+			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
+			SELECT * FROM ckv, fkv ORDER BY id ASC`,
+			CurrentRevSQL, CompactRevSQL, WithOldVal, Nulls(WithOldVal)), opts, "AfterSingleOldVal"),
 
 		DeleteSQL: query.New(`
 			DELETE FROM kine
 			WHERE id = ?`,
-			paramCharacter, numbered, "Delete"),
+			opts, "Delete"),
 
 		UpdateCompactSQL: query.New(`
 			UPDATE kine
 			SET prev_revision = ?
 			WHERE name = 'compact_rev_key'`,
-			paramCharacter, numbered, "UpdateCompact"),
+			opts, "UpdateCompact"),
 
-		InsertLastInsertIDSQL: query.New(`
-			INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			SELECT ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value`,
-			paramCharacter, numbered, "InsertLastInsertID"),
-
-		InsertSQL: query.New(`
-			INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			SELECT ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value RETURNING id`,
-			paramCharacter, numbered, "Insert"),
-
-		FillSQL: query.New(`
-			INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			paramCharacter, numbered, "Fill"),
+		FillSQL: query.New(fmt.Sprintf(`
+			INSERT %s INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) %s`, opts.ConflictPre, opts.ConflictPost),
+			opts, "Fill"),
 	}, err
+}
+
+func (d *Generic) prepare(ctx context.Context, sql *query.Named) (*query.Stmt, error) {
+	logrus.Tracef("PREPARE: %s", sql)
+	conn, err := d.DB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stmt, err := conn.PrepareContext(ctx, sql.Query)
+	if err != nil {
+		return nil, err
+	}
+	return &query.Stmt{Named: sql, Conn: conn, Stmt: stmt}, nil
+}
+
+func (d *Generic) queryStatement(ctx context.Context, stmt *query.Stmt, args ...any) (result *sql.Rows, err error) {
+	query := stmt.Fill(args)
+	logrus.Tracef("QUERY PREPARED: %s", query)
+	startTime := time.Now()
+	defer func() {
+		metrics.ObserveSQL(startTime, d.ErrCode(err), 0, query)
+	}()
+	return stmt.Stmt.QueryContext(ctx, args...)
 }
 
 func (d *Generic) query(ctx context.Context, sql *query.Named, args ...any) (result *sql.Rows, err error) {
@@ -368,7 +383,7 @@ func (d *Generic) SetCompactRevision(ctx context.Context, revision int64) error 
 
 func (d *Generic) Compact(ctx context.Context, from, to int64) (int64, error) {
 	logrus.Tracef("COMPACT %v => %v", from, to)
-	res, err := d.execute(ctx, d.CompactSQL, from, to, from, to)
+	res, err := d.execute(ctx, d.CompactSQL, from, to, from, to-1)
 	if err != nil {
 		return 0, err
 	}
@@ -503,6 +518,18 @@ func (d *Generic) After(ctx context.Context, key, end string, rev, limit int64) 
 	return d.query(ctx, sql, key, end, rev)
 }
 
+func (d *Generic) PrepareAfter(ctx context.Context, limit int64) (*query.Stmt, error) {
+	sql := d.AfterAllOldValSQL
+	if limit > 0 {
+		sql = sql.Appendf("LIMIT %d", limit)
+	}
+	return d.prepare(ctx, sql)
+}
+
+func (d *Generic) QueryAfter(ctx context.Context, stmt *query.Stmt, rev int64) (*sql.Rows, error) {
+	return d.queryStatement(ctx, stmt, rev)
+}
+
 func (d *Generic) Fill(ctx context.Context, revision int64) error {
 	_, err := d.execute(ctx, d.FillSQL, revision, fmt.Sprintf("gap-%d", revision), 0, 1, 0, 0, 0, nil, nil)
 	return err
@@ -512,58 +539,43 @@ func (d *Generic) IsFill(key string) bool {
 	return strings.HasPrefix(key, "gap-")
 }
 
-//nolint:revive
-func (d *Generic) Insert(ctx context.Context, key string, create, delete bool, createRevision, previousRevision int64, ttl int64, value []byte) (id int64, err error) {
-	if d.TranslateErr != nil {
-		defer func() {
-			if err != nil {
-				err = d.TranslateErr(err)
+// IsTxRetry returns true if the driver indicates that err is transient, and that the
+// transaction that returned it should be restarted from the beginning.
+func (d *Generic) IsTxRetry(err error) bool {
+	return d.TxRetry != nil && d.TxRetry(err)
+}
+
+func (d *Generic) Insert(ctx context.Context, key string, created, deleted bool, previousRevision, ttl int64, value []byte) (int64, error) {
+	wait := strategy.Backoff(backoff.Linear(100 * time.Millisecond))
+	var id int64
+	var err error
+	for i := range uint(20) {
+		tx, terr := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if terr != nil {
+			return 0, terr
+		}
+		id, err = tx.Insert(ctx, key, created, deleted, previousRevision, ttl, value)
+		if err == nil {
+			if err := tx.Commit(); err != nil {
+				return 0, err
 			}
-		}()
-	}
-
-	cVal := 0
-	dVal := 0
-	if create {
-		cVal = 1
-	}
-	if delete {
-		dVal = 1
-	}
-
-	if d.LastInsertID {
-		row, err := d.execute(ctx, d.InsertLastInsertIDSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, previousRevision)
-		if err != nil {
+			return id, nil
+		}
+		// A gap fill can claim the reserved id. PostgreSQL aborts the losing
+		// transaction, so retry only after a successful rollback.
+		if rerr := tx.Rollback(); rerr != nil {
+			return 0, errors.Join(err, rerr)
+		}
+		if !d.isInsertRetry(err) {
 			return 0, err
 		}
-		return row.LastInsertId()
-	}
-
-	// Drivers without LastInsertID support may conflict on the serial id key when inserting rows,
-	// as the ID is reserved at the beginning of the implicit transaction, but does not become
-	// visible until the transaction completes, at which point we may have already created a gap fill record.
-	// Retry the insert if the driver indicates a retriable insert error, to avoid presenting a spurious
-	// duplicate key error to the client.
-	wait := strategy.Backoff(backoff.Linear(100 * time.Millisecond))
-	for i := uint(0); i < 20; i++ {
-		row := d.queryRow(ctx, d.InsertSQL, key, cVal, dVal, createRevision, previousRevision, ttl, value, previousRevision)
-		err = row.Scan(&id)
-
-		if err != nil && d.InsertRetry != nil && d.InsertRetry(err) {
-			logrus.Warnf("Retriable insert error for key %v: %v", key, err)
-			metrics.InsertErrorsTotal.WithLabelValues("true").Inc()
-			wait(i)
-			continue
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
-
-		if err != nil {
-			metrics.InsertErrorsTotal.WithLabelValues("false").Inc()
-			logrus.WithField("key", key).WithField("createRevision", createRevision).WithField("previousRevision", previousRevision).Errorf("Insert error for key %v: %v", key, err)
-		}
-
-		return id, err
+		logrus.Debugf("Retrying insert for key %s: %v", key, err)
+		wait(i)
 	}
-	return
+	return id, err
 }
 
 func (d *Generic) GetSize(ctx context.Context) (int64, error) {
@@ -587,4 +599,24 @@ func (d *Generic) TranslateStartKey(startKey string) string {
 		return d.TranslateStartKeyFunc(startKey)
 	}
 	return startKey
+}
+
+// make a list of nulls equal to a list of columns
+func Nulls(cols string) string {
+	c := strings.Split(cols, ", ")
+	for i := range c {
+		c[i] = "NULL"
+	}
+	return strings.Join(c, ", ")
+}
+
+func (d *Generic) isInsertRetry(err error) bool {
+	return d.InsertRetry != nil && d.InsertRetry(err)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

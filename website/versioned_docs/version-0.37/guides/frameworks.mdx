@@ -1,0 +1,48 @@
+---
+sidebar_position: 11
+description: Use petri from Ginkgo and from frameworks without a testing.T.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Suite from '!!raw-loader!@site/_versioned_examples/version-0.37/ginkgo/suite_test.go';
+import Spec from '!!raw-loader!@site/_versioned_examples/version-0.37/ginkgo/collection_test.go';
+
+# Ginkgo and other frameworks
+
+## Ginkgo
+
+Ginkgo's `GinkgoTB()` turns the running spec into a `testing.TB`. petri's
+helpers then work in specs as they do in plain tests, including the shared
+plane. Cleanups that petri registers, such as deleting the test's namespace,
+run when the spec ends.
+
+<CodeBlock language="go" title="suite_test.go">{Suite}</CodeBlock>
+
+<CodeBlock language="go" title="collection_test.go">{Spec}</CodeBlock>
+
+A kubebuilder suite built on envtest needs none of this: switch to the
+[envtest drop-in](migrating-from-envtest.mdx) and keep the suite as it is.
+
+## Without a testing.TB
+
+Most helpers have a variant for frameworks that cannot provide a
+`testing.TB`. It takes a context and returns an error:
+
+| With a `testing.TB` | Context variant |
+|---|---|
+| `petri.Start(t)` | `petri.New(ctx)`, then `Stop` |
+| `cp.Namespace(t)` | `cp.NewNamespace(ctx)`; you delete it |
+| `cp.InstallCRDs(t, ...)` | `cp.InstallCRDsCtx(ctx, ...)` |
+| `cp.InstallAdmissionWebhooks(t, ...)` | `cp.InstallAdmissionWebhooksCtx(ctx, ...)`, which returns a cleanup |
+| `petri.WaitFor(t, ...)` | `petri.WaitUntil(ctx, ...)` |
+| `petri.Retry(t, ...)` | `petri.RetryUntil(ctx, ...)` |
+| `cp.AddNode(t, ...)` | `cp.AddNodeCtx(ctx, ...)`; you delete it |
+| `node.Drain(t)`, `node.Cordon(t)`, … | `node.DrainCtx(ctx)`, `node.CordonCtx(ctx)`, … |
+| `cp.Bind(t, ...)`, `cp.Evict(t, ...)`, … | `cp.BindCtx(ctx, ...)`, `cp.EvictCtx(ctx, ...)`, … |
+| `cp.ExpectPod(t, ...)` | `cp.ExpectPodCtx(ctx, ...)` |
+| `cp.ExpectPods(t, ...)` | `cp.ExpectPodsCtx(ctx, ...)`, then `Verify(ctx)` |
+| `cp.StrictPods(t)` | `cp.StrictPodsCtx(ctx)`, then `cp.UnexpectedPods()` |
+
+The context variants leave cleanup to you. Two things need a `testing.TB` and
+have no variant: `cp.EnableControllers` and the shared plane. Without a
+`testing.TB`, start a dedicated plane with `petri.New`.

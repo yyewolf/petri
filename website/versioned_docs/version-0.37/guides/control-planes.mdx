@@ -1,0 +1,70 @@
+---
+sidebar_position: 1
+description: The shared control plane, dedicated ones, and how they start and stop.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Shared from '!!raw-loader!@site/_versioned_examples/version-0.37/controlplanes/shared_test.go';
+import Dedicated from '!!raw-loader!@site/_versioned_examples/version-0.37/controlplanes/dedicated_test.go';
+
+# Control planes
+
+A petri control plane is upstream kube-apiserver, serving on a loopback port
+from inside your test process. It stores data in kine's in-memory stand-in for
+etcd and generates its certificates and keys at startup.
+
+There are two kinds: the shared plane and dedicated planes.
+
+## The shared control plane
+
+`petri.Start(t)` returns one control plane for the whole test binary. The
+first call starts it, which takes about two seconds, and later calls return the
+same plane. It is never stopped; it goes away when the process exits.
+
+<CodeBlock language="go" title="shared_test.go">{Shared}</CodeBlock>
+
+Each test works in its own namespace (see
+[namespaces and clients](namespaces-and-clients.mdx)). Cluster-wide changes
+only ever add to the plane: a CRD a test installs or a controller it enables
+stays for every later test. Installing or enabling the same thing twice is
+safe. Write tests that still pass when other tests share the plane.
+
+If startup fails, `Start` fails the test and prints the control plane's logs.
+Every later `Start` call in the binary reports the same failure.
+
+## Dedicated control planes
+
+`petri.New(ctx)` starts a plane that belongs to the caller. Use one when a test
+needs a cluster to itself, for example for:
+
+- [Nodes and the scheduler](nodes.mdx), which only dedicated planes have;
+- envtest's behaviour, with `petri.WithoutDefaultControllers()`;
+- cluster-wide state the test must own, such as CRD conversion webhooks.
+
+<CodeBlock language="go" title="dedicated_test.go">{Dedicated}</CodeBlock>
+
+The context only bounds startup. `Stop` shuts the plane down and returns once
+every goroutine it started has exited. Calling it again returns the same
+result. Parallel tests can each run their own dedicated plane, and the planes
+do not see each other.
+
+## What runs by default
+
+Every plane runs the namespace controller and the garbage collector. `Start`
+and `New` return once both are ready. Other controllers stay off until a test
+enables them; see [built-in controllers](controllers.mdx).
+
+`petri.WithoutDefaultControllers()` starts a dedicated plane without those two,
+for tests written against envtest. Deleted namespaces then stay `Terminating`,
+and dependents outlive their owner. The shared plane always runs them.
+
+The API server runs upstream admission, except for the `ServiceAccount`
+admission plugin, which is off as in envtest. A Pod created in a new namespace
+therefore does not wait for the `default` ServiceAccount. If your code needs
+that account, enable the ServiceAccount controller.
+
+## Logs
+
+petri captures the control plane's logs and prints them when startup fails.
+`PETRI_VERBOSE=1` also prints them while tests run; see
+[debugging](../practices/debugging.mdx#seeing-the-control-planes-logs).

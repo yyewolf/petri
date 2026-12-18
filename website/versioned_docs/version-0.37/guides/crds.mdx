@@ -1,0 +1,61 @@
+---
+sidebar_position: 4
+description: Install CustomResourceDefinitions from files, embedded manifests or objects.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Install from '!!raw-loader!@site/_versioned_examples/version-0.37/crds/install_test.go';
+import Status from '!!raw-loader!@site/_versioned_examples/version-0.37/crds/status_test.go';
+import Manifest from '!!raw-loader!@site/_versioned_examples/version-0.37/crds/testdata/widgets.yaml';
+
+# CRDs
+
+`cp.InstallCRDs(t, sources...)` installs CustomResourceDefinitions. It returns
+once each CRD is `Established` and discovery serves its resources, so a
+RESTMapper or client built right after it already knows the new kinds.
+
+<CodeBlock language="go" title="install_test.go">{Install}</CodeBlock>
+
+<CodeBlock language="yaml" title="testdata/widgets.yaml">{Manifest}</CodeBlock>
+
+## Sources
+
+A source can be:
+
+- a path to a file, or to a directory that is read recursively;
+- an `fs.FS`, such as manifests embedded with `//go:embed`;
+- a `*apiextensionsv1.CustomResourceDefinition` object.
+
+Files can be YAML or JSON, with several documents per file. Documents that are
+not CRDs are skipped, as in envtest, so you can point it at a directory of
+mixed manifests such as kubebuilder's `config/crd/bases`.
+
+## Installing from many tests
+
+Call `InstallCRDs` in each test that needs the CRDs, not once in `TestMain`.
+Parallel tests can install the same CRDs safely:
+
+- a CRD that does not exist yet is created;
+- a CRD that exists with the same spec, after the API server's defaulting, is
+  left alone;
+- a CRD that exists with a different spec fails the test and shows the diff.
+
+CRDs are never deleted, because other tests on the shared plane may still use
+them.
+
+## Waiting on custom resources
+
+Custom resources have no typed client unless you generate one. To use the
+[wait helpers](waiting.mdx) on them, wrap a dynamic client's resource with
+`petri.DynamicResource`:
+
+<CodeBlock language="go" title="status_test.go">{Status}</CodeBlock>
+
+The namespace controller and the garbage collector handle custom resources
+too, even for CRDs installed after the plane started. Deleting a namespace
+removes them, and their owner references cascade.
+
+## Without a testing.T
+
+[`cp.InstallCRDsCtx(ctx, sources...)`](https://pkg.go.dev/github.com/yyewolf/petri#ControlPlane.InstallCRDsCtx) returns an error instead of failing a
+test.

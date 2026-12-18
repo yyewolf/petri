@@ -1,0 +1,82 @@
+---
+sidebar_position: 6
+description: The controllers petri runs, which are on by default, and how to enable the rest.
+---
+
+import CodeBlock from '@theme/CodeBlock';
+import Nodeless from '!!raw-loader!@site/_versioned_examples/version-0.37/controllers/nodeless_test.go';
+
+# Built-in controllers
+
+petri runs the upstream controllers from kube-controller-manager inside your
+test process. It does not run kube-controller-manager itself. Instead, a small
+manager starts each controller, with shared informers, when a test asks for
+it.
+
+## On by default
+
+Every plane runs two controllers:
+
+- the namespace controller, which empties and removes a deleted namespace;
+- the garbage collector, which deletes dependents when their owner is deleted,
+  with background, foreground and orphan propagation, for built-in kinds and
+  custom resources.
+
+`Start` and `New` return once both have synced, so they see the first object a
+test creates. This is the main difference from envtest. A dedicated plane
+started with `petri.WithoutDefaultControllers()` runs neither.
+
+## Enabling the others
+
+`cp.EnableControllers(t, controllers...)` starts controllers and returns once
+they have synced, so they see an object created on the next line.
+
+<CodeBlock language="go" title="nodeless_test.go">{Nodeless}</CodeBlock>
+
+- Parallel tests can enable the same controller safely. On the shared plane, a
+  controller stays on for every later test once one test enables it.
+- Enabling a controller never enables another. The Deployment controller on its
+  own creates ReplicaSets but no Pods.
+- `petri.WorkloadControllers()` returns all the workload controllers.
+
+| Controller | What it does |
+|---|---|
+| `DeploymentController` | Rolls Deployments out through ReplicaSets. |
+| `ReplicaSetController` | Keeps `spec.replicas` Pods per ReplicaSet. |
+| `StatefulSetController` | Creates StatefulSet Pods in order. |
+| `DaemonSetController` | Places one Pod per eligible Node. |
+| `JobController` | Runs Jobs' Pods and marks Jobs complete or failed. |
+| `CronJobController` | Creates Jobs on a schedule. |
+| `TTLAfterFinishedController` | Deletes finished Jobs after `ttlSecondsAfterFinished`. |
+| `EndpointSliceController` | Keeps an EndpointSlice per Service with a selector. |
+| `ServiceAccountController` | Keeps a `default` ServiceAccount in every namespace. |
+| `ServiceAccountTokenController` | Fills legacy service-account token Secrets with a token the API server accepts. |
+| `ResourceQuotaController` | Keeps quotas' `status.used` current. Quota admission is on regardless, so hard limits are enforced even with the controller off. |
+| `DisruptionController` | Computes PodDisruptionBudget statuses. |
+| `SchedulerController` | kube-scheduler; see [Nodes and scheduling](nodes.mdx). |
+
+## Without Nodes
+
+The shared plane has no Nodes, and a dedicated plane has none until a test
+adds them. Without Nodes, Pods stay `Pending`, and each workload controller
+stops at the point where it needs a running Pod:
+
+| Controller | On a plane without Nodes |
+|---|---|
+| Deployment, ReplicaSet | Create Pods, which stay Pending; Deployments never become Available. |
+| StatefulSet | With the default `OrderedReady` policy, creates Pod 0 and waits for it forever. |
+| DaemonSet | Creates no Pods: there is no Node to run them on. |
+| Job | Creates Pods up to `parallelism`; the Job never completes. |
+| EndpointSlice | Creates EndpointSlices with no endpoints: no Pod is ever Ready. |
+| Disruption | Every budget settles on zero `disruptionsAllowed`. |
+
+Many tests need no more than this. If your operator creates Deployments, you
+can check what it created without running anything. To test further, add
+[Nodes](nodes.mdx) on a dedicated plane. Deployments then become Available and
+StatefulSets roll out, and Jobs complete when the test completes their Pods.
+
+## CronJobs
+
+The CronJob controller follows the wall clock, and upstream has no way to
+inject a fake one. To test what a CronJob runs, create a Job from its
+`spec.jobTemplate` in the test instead of waiting for the schedule.
